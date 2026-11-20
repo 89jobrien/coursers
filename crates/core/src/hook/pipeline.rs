@@ -65,8 +65,8 @@ pub enum HookAction {
     },
     /// Emit a system message (informational, non-blocking).
     Notify { template: String },
-    /// Pipe the tool's output through the `redact` binary and replace it
-    /// (PostToolUse only). Requires `redact` (obfsck) on PATH.
+    /// Pipe the tool's output through `obfsck redact` and replace it (PostToolUse only).
+    /// Requires `obfsck` on PATH. If it cannot run, the output is withheld, not passed through.
     Redact {
         #[serde(default)]
         level: Option<String>,
@@ -460,14 +460,18 @@ pub fn run_pipeline(config: &HookPipelineConfig, ctx: &HookContext) -> PipelineR
     result
 }
 
-/// Pipe `text` through `obfsck redact`. Fails open (returns `text`
-/// unchanged) if `obfsck` is missing or errors — a hook must never crash
-/// the tool call it's observing.
+/// Replacement text returned when redaction cannot run. Tool output is never passed through
+/// unredacted, so a missing or broken `obfsck` withholds the output instead.
+const REDACT_WITHHELD: &str =
+    "[crs] tool output withheld: obfsck redact is required and did not run. \
+     Install obfsck (`cargo install --path ~/Documents/GitHub/obfsck`) and retry.";
+
+/// Pipe `text` through `obfsck redact`. Fails closed: if `obfsck` is missing or errors,
+/// the output is replaced with [`REDACT_WITHHELD`] rather than passed through, so secrets
+/// never reach the model in cleartext. The hook still returns normally, so the tool call
+/// itself is not interrupted.
 ///
-/// Failing open is correct for availability but dangerous for secrecy: if `obfsck` is
-/// absent or broken, every secret in the output reaches the model in cleartext while the
-/// rule still logs `PASS`. So both failure paths warn on stderr. That channel is safe —
-/// hook stdout carries JSON — and `crs validate-hooks`/`crs log` stay unaffected.
+/// Each failure also warns on stderr, which is safe because hook stdout carries JSON.
 ///
 /// An empty warning is also emitted when redaction succeeds but changes nothing, since
 /// that is the expected case for ordinary output and silence would make a genuine
@@ -487,9 +491,9 @@ fn run_redact(text: &str, level: Option<&str>) -> String {
         Err(e) => {
             eprintln!(
                 "[crs] redact: could not run `obfsck redact --level {level}` ({e}); \
-                 output was NOT redacted"
+                 output WITHHELD"
             );
-            return text.to_string();
+            return REDACT_WITHHELD.to_string();
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -507,16 +511,16 @@ fn run_redact(text: &str, level: Option<&str>) -> String {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = stderr.trim();
             eprintln!(
-                "[crs] redact: `obfsck redact --level {level}` exited {}; output was NOT redacted{}{}",
+                "[crs] redact: `obfsck redact --level {level}` exited {}; output WITHHELD{}{}",
                 out.status,
                 if detail.is_empty() { "" } else { " — " },
                 detail.lines().next().unwrap_or(""),
             );
-            text.to_string()
+            REDACT_WITHHELD.to_string()
         }
         Err(e) => {
-            eprintln!("[crs] redact: waiting on obfsck failed ({e}); output was NOT redacted");
-            text.to_string()
+            eprintln!("[crs] redact: waiting on obfsck failed ({e}); output WITHHELD");
+            REDACT_WITHHELD.to_string()
         }
     }
 }
