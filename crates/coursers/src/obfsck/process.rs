@@ -3,7 +3,9 @@
 /// ProcessObfsckMcpClient — communicates with `obfsck-mcp` via JSON-RPC stdio.
 ///
 /// Spawns the binary once per call (stateless; acceptable for infrequent use).
-/// All methods fail-open: if the binary is missing or returns an error, returns empty.
+/// A failed call returns empty results to the caller, which is indistinguishable from "no hits".
+/// So every failure is reported on stderr. Callers that must not treat "unknown" as clean
+/// need the trait to return a `Result`; that change is not made here.
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -15,6 +17,15 @@ pub struct ProcessObfsckMcpClient;
 impl ProcessObfsckMcpClient {
     // qual:allow(iosp) reason: "I/O boundary — spawns subprocess"
     fn call(&self, request: &serde_json::Value) -> Option<serde_json::Value> {
+        let resp = self.call_raw(request);
+        if resp.is_none() {
+            eprintln!("obfsck-mcp: call failed; the result is UNKNOWN, not clean");
+        }
+        resp
+    }
+
+    // qual:allow(iosp) reason: "I/O boundary — spawns subprocess"
+    fn call_raw(&self, request: &serde_json::Value) -> Option<serde_json::Value> {
         let mut child = Command::new("obfsck-mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

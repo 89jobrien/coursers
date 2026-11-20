@@ -1538,6 +1538,8 @@ pub fn cmd_discover(
                 if !suggestions.is_empty() {
                     write_obfsck_filters(&suggestions, ctx.join("obfsck-filters.yaml"));
                 }
+            } else {
+                eprintln!("obfsck-mcp is required for --generate-filters and is not on PATH; no filters generated");
             }
         }
     }
@@ -1592,7 +1594,14 @@ fn write_tools_yaml(
     }
 
     // Audit the YAML for secrets via obfsck-mcp before writing — surfaces hits to stderr.
-    obfsck_audit_mcp(&out);
+    // obfsck is mandatory: if the audit cannot run, the file is not written.
+    if !obfsck_audit_mcp(&out) {
+        eprintln!(
+            "refusing to write {}: obfsck-mcp is required for the secret audit and did not run",
+            path.display()
+        );
+        return;
+    }
 
     match std::fs::File::create(&path).and_then(|mut f| f.write_all(out.as_bytes())) {
         Ok(()) => eprintln!("wrote {}", path.display()),
@@ -1601,11 +1610,11 @@ fn write_tools_yaml(
 }
 
 /// Audit content for secrets via obfsck-mcp; surface hits to stderr.
-/// Falls back silently if obfsck-mcp is not on PATH.
-fn obfsck_audit_mcp(content: &str) {
+/// Returns `false` when obfsck-mcp is not on PATH, so the caller can refuse to write.
+fn obfsck_audit_mcp(content: &str) -> bool {
     use coursers_core::obfsck::ObfsckMcp as _;
     let Some(client) = crate::obfsck::detect() else {
-        return;
+        return false;
     };
     let hits = client.audit(content);
     if !hits.is_empty() {
@@ -1614,6 +1623,7 @@ fn obfsck_audit_mcp(content: &str) {
             eprintln!("  {} ({})", h.label, h.count);
         }
     }
+    true
 }
 
 /// Write filter suggestions from obfsck-mcp to `.ctx/obfsck-filters.yaml`.
