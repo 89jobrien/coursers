@@ -216,6 +216,17 @@
       "exceptions": [],
       "exception_policy": "allow_if_any_match",
       "message": "Do not change directories. Use absolute paths in commands, `git -C <path>` for git operations, or pass `path` parameters to tools (Glob, Grep, Read). Changing directory loses working directory state and breaks hooks that depend on cwd."
+    },
+    {
+      "id": "no-raw-cargo",
+      "enabled": true,
+      "description": "Use taskit instead of raw cargo or just for gates",
+      "pattern": "\\bcargo\\s+(fmt|clippy|test|nextest|check|build|deny|run|bench|doc)\\b|(^|[;&|(]\\s*)just\\s",
+      "pattern_flags": "",
+      "target_commands": ["cargo", "just"],
+      "exceptions": [],
+      "exception_policy": "allow_if_any_match",
+      "message": "Use taskit, not raw cargo/just: taskit check fmt | lint | quick | ci, taskit test run."
     }
   ],
 

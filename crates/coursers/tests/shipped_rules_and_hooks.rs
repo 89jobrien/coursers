@@ -195,6 +195,7 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         "nu -c 'cargo build'",
     ),
     ("no-cd-use-absolute-paths", "cd ../other", "pwd"),
+    ("no-raw-cargo", "cargo nextest run", "taskit test run"),
 ];
 
 #[test]
