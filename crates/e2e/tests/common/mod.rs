@@ -56,7 +56,18 @@ pub(crate) fn profile_dir_from_test_executable(executable: &Path) -> PathBuf {
 }
 
 pub(crate) fn binary_for_test_executable(executable: &Path, name: &str) -> PathBuf {
-    binary_in_profile(&profile_dir_from_test_executable(executable), name)
+    let profile_dir = profile_dir_from_test_executable(executable);
+    let direct = binary_in_profile(&profile_dir, name);
+    if direct.is_file() {
+        return direct;
+    }
+    // Test executables can sit under build-script OUT_DIRs, so the profile dir
+    // derived from them may be wrong. Walk up to the first ancestor holding the binary.
+    executable
+        .ancestors()
+        .map(|dir| binary_in_profile(dir, name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or(direct)
 }
 
 fn binary_in_profile(profile_dir: &Path, name: &str) -> PathBuf {
