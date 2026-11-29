@@ -462,8 +462,7 @@ pub fn run_pipeline(config: &HookPipelineConfig, ctx: &HookContext) -> PipelineR
 
 /// Replacement text returned when redaction cannot run. Tool output is never passed through
 /// unredacted, so a missing or broken `obfsck` withholds the output instead.
-const REDACT_WITHHELD: &str =
-    "[crs] tool output withheld: obfsck redact is required and did not run. \
+const REDACT_WITHHELD: &str = "[crs] tool output withheld: obfsck redact is required and did not run. \
      Install obfsck (`cargo install --path ~/Documents/GitHub/obfsck`) and retry.";
 
 /// Pipe `text` through `obfsck redact`. Fails closed: if `obfsck` is missing or errors,
@@ -687,9 +686,59 @@ fn run_side_effect(args: &[String], capture: bool, ctx: &HookContext, result: &m
     if capture && out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !stdout.is_empty() {
-            result.messages.push(stdout);
+            result.messages.push(summarize_captured_output(stdout));
         }
     }
+}
+
+/// Captured output above this size is summarized before it reaches the transcript.
+const CAPTURED_OUTPUT_INLINE_MAX: usize = 4096;
+/// Lines kept inline from a summarized capture.
+const CAPTURED_OUTPUT_PREVIEW_LINES: usize = 20;
+
+/// Keeps small captured output inline. For larger output, returns a bounded
+/// preview and writes the full text to a file, so the transcript only carries
+/// the preview and the path.
+fn summarize_captured_output(stdout: String) -> String {
+    if stdout.len() <= CAPTURED_OUTPUT_INLINE_MAX {
+        return stdout;
+    }
+    let total_bytes = stdout.len();
+    let total_lines = stdout.lines().count();
+    let preview: String = stdout
+        .lines()
+        .take(CAPTURED_OUTPUT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let preview = truncate_at_char_boundary(&preview, CAPTURED_OUTPUT_INLINE_MAX);
+    let location = match write_full_output(&stdout) {
+        Some(path) => format!("full output: {}", path.display()),
+        None => "full output could not be written".to_string(),
+    };
+    format!("{preview}\n[... {total_lines} lines, {total_bytes} bytes total; {location}]")
+}
+
+fn truncate_at_char_boundary(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn write_full_output(stdout: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("coursers-hook-output");
+    std::fs::create_dir_all(&dir).ok()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = dir.join(format!("{}-{nanos}.txt", std::process::id()));
+    std::fs::write(&path, stdout).ok()?;
+    Some(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -873,6 +922,38 @@ mod tests {
         let mut context = ctx(HookEvent::PostToolUse, "/tmp/x.rs");
         context.raw_json = raw_json.map(str::to_string);
         run_pipeline(&config, &context)
+    }
+
+    #[test]
+    fn summarize_captured_output_keeps_small_output_inline() {
+        let text = "alpha\nbeta".to_string();
+        assert_eq!(summarize_captured_output(text.clone()), text);
+    }
+
+    #[test]
+    fn summarize_captured_output_previews_and_spills_large_output() {
+        let full: String = (1..=2000).map(|n| format!("{n}\n")).collect();
+        let summary = summarize_captured_output(full.clone());
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), CAPTURED_OUTPUT_PREVIEW_LINES + 1);
+        assert_eq!(lines[0], "1");
+        assert_eq!(lines[CAPTURED_OUTPUT_PREVIEW_LINES - 1], "20");
+
+        let tail = lines[CAPTURED_OUTPUT_PREVIEW_LINES];
+        assert!(
+            tail.starts_with(&format!(
+                "[... 2000 lines, {} bytes total; full output: ",
+                full.len()
+            )),
+            "unexpected summary line: {tail}"
+        );
+        let path = tail
+            .split("full output: ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(']'))
+            .expect("summary names the spill file");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), full);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
