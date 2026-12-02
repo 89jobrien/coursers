@@ -1542,7 +1542,9 @@ pub fn cmd_discover(
                     write_obfsck_filters(&suggestions, ctx.join("obfsck-filters.yaml"));
                 }
             } else {
-                eprintln!("obfsck-mcp is required for --generate-filters and is not on PATH; no filters generated");
+                eprintln!(
+                    "obfsck-mcp is required for --generate-filters and is not on PATH; no filters generated"
+                );
             }
         }
     }
