@@ -65,8 +65,8 @@ pub enum HookAction {
     },
     /// Emit a system message (informational, non-blocking).
     Notify { template: String },
-    /// Pipe the tool's output through the `redact` binary and replace it
-    /// (PostToolUse only). Requires `redact` (obfsck) on PATH.
+    /// Pipe the tool's output through `obfsck redact` and replace it (PostToolUse only).
+    /// Requires `obfsck` on PATH. If it cannot run, the output is withheld, not passed through.
     Redact {
         #[serde(default)]
         level: Option<String>,
@@ -460,14 +460,17 @@ pub fn run_pipeline(config: &HookPipelineConfig, ctx: &HookContext) -> PipelineR
     result
 }
 
-/// Pipe `text` through `obfsck redact`. Fails open (returns `text`
-/// unchanged) if `obfsck` is missing or errors — a hook must never crash
-/// the tool call it's observing.
+/// Replacement text returned when redaction cannot run. Tool output is never passed through
+/// unredacted, so a missing or broken `obfsck` withholds the output instead.
+const REDACT_WITHHELD: &str = "[crs] tool output withheld: obfsck redact is required and did not run. \
+     Install obfsck (`cargo install --path ~/Documents/GitHub/obfsck`) and retry.";
+
+/// Pipe `text` through `obfsck redact`. Fails closed: if `obfsck` is missing or errors,
+/// the output is replaced with [`REDACT_WITHHELD`] rather than passed through, so secrets
+/// never reach the model in cleartext. The hook still returns normally, so the tool call
+/// itself is not interrupted.
 ///
-/// Failing open is correct for availability but dangerous for secrecy: if `obfsck` is
-/// absent or broken, every secret in the output reaches the model in cleartext while the
-/// rule still logs `PASS`. So both failure paths warn on stderr. That channel is safe —
-/// hook stdout carries JSON — and `crs validate-hooks`/`crs log` stay unaffected.
+/// Each failure also warns on stderr, which is safe because hook stdout carries JSON.
 ///
 /// An empty warning is also emitted when redaction succeeds but changes nothing, since
 /// that is the expected case for ordinary output and silence would make a genuine
@@ -487,9 +490,9 @@ fn run_redact(text: &str, level: Option<&str>) -> String {
         Err(e) => {
             eprintln!(
                 "[crs] redact: could not run `obfsck redact --level {level}` ({e}); \
-                 output was NOT redacted"
+                 output WITHHELD"
             );
-            return text.to_string();
+            return REDACT_WITHHELD.to_string();
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -507,16 +510,16 @@ fn run_redact(text: &str, level: Option<&str>) -> String {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = stderr.trim();
             eprintln!(
-                "[crs] redact: `obfsck redact --level {level}` exited {}; output was NOT redacted{}{}",
+                "[crs] redact: `obfsck redact --level {level}` exited {}; output WITHHELD{}{}",
                 out.status,
                 if detail.is_empty() { "" } else { " — " },
                 detail.lines().next().unwrap_or(""),
             );
-            text.to_string()
+            REDACT_WITHHELD.to_string()
         }
         Err(e) => {
-            eprintln!("[crs] redact: waiting on obfsck failed ({e}); output was NOT redacted");
-            text.to_string()
+            eprintln!("[crs] redact: waiting on obfsck failed ({e}); output WITHHELD");
+            REDACT_WITHHELD.to_string()
         }
     }
 }
@@ -683,9 +686,59 @@ fn run_side_effect(args: &[String], capture: bool, ctx: &HookContext, result: &m
     if capture && out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !stdout.is_empty() {
-            result.messages.push(stdout);
+            result.messages.push(summarize_captured_output(stdout));
         }
     }
+}
+
+/// Captured output above this size is summarized before it reaches the transcript.
+const CAPTURED_OUTPUT_INLINE_MAX: usize = 4096;
+/// Lines kept inline from a summarized capture.
+const CAPTURED_OUTPUT_PREVIEW_LINES: usize = 20;
+
+/// Keeps small captured output inline. For larger output, returns a bounded
+/// preview and writes the full text to a file, so the transcript only carries
+/// the preview and the path.
+fn summarize_captured_output(stdout: String) -> String {
+    if stdout.len() <= CAPTURED_OUTPUT_INLINE_MAX {
+        return stdout;
+    }
+    let total_bytes = stdout.len();
+    let total_lines = stdout.lines().count();
+    let preview: String = stdout
+        .lines()
+        .take(CAPTURED_OUTPUT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let preview = truncate_at_char_boundary(&preview, CAPTURED_OUTPUT_INLINE_MAX);
+    let location = match write_full_output(&stdout) {
+        Some(path) => format!("full output: {}", path.display()),
+        None => "full output could not be written".to_string(),
+    };
+    format!("{preview}\n[... {total_lines} lines, {total_bytes} bytes total; {location}]")
+}
+
+fn truncate_at_char_boundary(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn write_full_output(stdout: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("coursers-hook-output");
+    std::fs::create_dir_all(&dir).ok()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = dir.join(format!("{}-{nanos}.txt", std::process::id()));
+    std::fs::write(&path, stdout).ok()?;
+    Some(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +922,38 @@ mod tests {
         let mut context = ctx(HookEvent::PostToolUse, "/tmp/x.rs");
         context.raw_json = raw_json.map(str::to_string);
         run_pipeline(&config, &context)
+    }
+
+    #[test]
+    fn summarize_captured_output_keeps_small_output_inline() {
+        let text = "alpha\nbeta".to_string();
+        assert_eq!(summarize_captured_output(text.clone()), text);
+    }
+
+    #[test]
+    fn summarize_captured_output_previews_and_spills_large_output() {
+        let full: String = (1..=2000).map(|n| format!("{n}\n")).collect();
+        let summary = summarize_captured_output(full.clone());
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), CAPTURED_OUTPUT_PREVIEW_LINES + 1);
+        assert_eq!(lines[0], "1");
+        assert_eq!(lines[CAPTURED_OUTPUT_PREVIEW_LINES - 1], "20");
+
+        let tail = lines[CAPTURED_OUTPUT_PREVIEW_LINES];
+        assert!(
+            tail.starts_with(&format!(
+                "[... 2000 lines, {} bytes total; full output: ",
+                full.len()
+            )),
+            "unexpected summary line: {tail}"
+        );
+        let path = tail
+            .split("full output: ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(']'))
+            .expect("summary names the spill file");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), full);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

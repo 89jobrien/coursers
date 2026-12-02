@@ -1,0 +1,3 @@
+[profile.default]
+# Run every test even after a failure, so one red test does not hide the rest.
+fail-fast = false

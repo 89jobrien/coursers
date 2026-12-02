@@ -1,10 +1,9 @@
 //! Redaction must never fail silently.
 //!
-//! `run_redact` fails open by design — a hook must not crash the tool call it observes — but
-//! failing open on a *secrecy* boundary means a broken or missing `obfsck` lets every secret
-//! in every tool result reach the model in cleartext while the rule still logs `PASS`. These
-//! tests pin the stderr warning that makes that condition visible, and pin that stdout stays
-//! protocol-clean when it fires.
+//! `run_redact` fails closed: obfsck is mandatory, so a missing or broken `obfsck` withholds the
+//! tool output rather than letting secrets reach the model in cleartext. These tests pin the
+//! stderr warning that makes each failure visible, and pin that stdout stays protocol-clean
+//! when it fires.
 //!
 //! `obfsck` is replaced by a stub on `PATH`, so these tests assert the failure wiring rather
 //! than obfsck's own detection quality.
@@ -114,15 +113,15 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
 
-/// The regression: a non-zero exit must be loud, and must say the output was not redacted.
+/// The regression: a non-zero exit must be loud, and must say the output was withheld.
 #[test]
-fn nonzero_obfsck_exit_warns_that_output_was_not_redacted() {
+fn nonzero_obfsck_exit_warns_that_output_was_withheld() {
     let f = Fixture::new(Some("#!/bin/sh\nexit 3\n"));
     let out = f.run();
     let err = stderr_of(&out);
     assert!(
-        err.contains("NOT redacted"),
-        "expected an explicit not-redacted warning, got: {err:?}"
+        err.contains("WITHHELD"),
+        "expected an explicit withheld warning, got: {err:?}"
     );
     assert!(
         err.contains("exit status: 3"),
@@ -148,7 +147,7 @@ fn missing_obfsck_warns_rather_than_passing_quietly() {
     let f = Fixture::new(None);
     let err = stderr_of(&f.run());
     assert!(
-        err.contains("could not run") && err.contains("NOT redacted"),
+        err.contains("could not run") && err.contains("WITHHELD"),
         "missing obfsck must warn, got: {err:?}"
     );
 }

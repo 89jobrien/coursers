@@ -2,13 +2,19 @@
 
 use crate::config::BYTES_PER_TOKEN;
 
+/// Shells whose `-c` argument is itself a command line. Their stem is taken from the
+/// inner command, so `nu -c "gh issue list"` groups as `gh issue`, not `nu`.
+const SHELL_WRAPPERS: &[&str] = &["nu", "bash", "zsh", "sh"];
+
 /// Extracts the command stem (1–2 token prefix) used for frequency grouping.
 ///
 /// Rules:
 /// 1. Strip leading `KEY=val` env assignments.
 /// 2. Strip path prefix from token 0 (keep only the basename).
-/// 3. If token 1 exists and does not start with `-`, append it: `cargo nextest`.
-///    Otherwise stem = token 0 only.
+/// 3. If token 0 is a shell wrapper invoked as `<shell> -c "<cmd>"`, recurse into `<cmd>`.
+/// 4. If token 1 exists, does not start with `-`, and is a plain word (letters, digits,
+///    `-`, `_`), append it: `cargo nextest`. Paths, globs, and quoted args are not
+///    subcommands, so they are dropped. Otherwise stem = token 0 only.
 pub fn stem_of(command: &str) -> String {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     if tokens.is_empty() {
@@ -28,15 +34,33 @@ pub fn stem_of(command: &str) -> String {
     // Strip path prefix from token 0
     let base = tokens[0].rsplit('/').next().unwrap_or(tokens[0]);
 
-    // Append token 1 if it exists, is not a flag, AND token 2 exists
+    // `nu -c "gh issue list"`: the wrapper is not the interesting command, its argument is.
+    if SHELL_WRAPPERS.contains(&base) && tokens.get(1) == Some(&"-c") && tokens.len() > 2 {
+        let inner = tokens[2..].join(" ");
+        let inner = inner.trim_matches(|c| c == '"' || c == '\'');
+        let inner_stem = stem_of(inner);
+        if !inner_stem.is_empty() {
+            return inner_stem;
+        }
+    }
+
+    // Append token 1 if it exists, is a plain word, AND token 2 exists
     if tokens.len() > 2
         && let Some(t1) = tokens.get(1)
-        && !t1.starts_with('-')
+        && is_plain_word(t1)
     {
         return format!("{base} {t1}");
     }
 
     base.to_string()
+}
+
+/// True for subcommand-like tokens: letters, digits, `-`, `_`, not starting with `-`.
+fn is_plain_word(token: &str) -> bool {
+    !token.starts_with('-')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 use crate::rules::Rule;
@@ -265,6 +289,38 @@ mod tests {
     #[test]
     fn stem_doob_todo() {
         assert_eq!(stem_of("doob todo list --project coursers"), "doob todo");
+    }
+
+    #[test]
+    fn stem_unwraps_nu_c_argument() {
+        assert_eq!(
+            stem_of(r#"nu -c "gh issue list --repo x --state open""#),
+            "gh issue"
+        );
+    }
+
+    #[test]
+    fn stem_unwraps_nu_c_bare_command() {
+        assert_eq!(stem_of(r#"nu -c "glob ~/x/**/*.rs | ignore""#), "glob");
+    }
+
+    #[test]
+    fn stem_unwraps_nu_c_with_chained_commands() {
+        assert_eq!(
+            stem_of(r#"nu -c "cd /Users/joe/dev/crux; git cat-file -t 5651398; print""#),
+            "cd"
+        );
+    }
+
+    #[test]
+    fn stem_path_token1_is_not_a_subcommand() {
+        assert_eq!(stem_of("rust-script /tmp/scan.rs arg"), "rust-script");
+        assert_eq!(stem_of("cd ~ && echo hi"), "cd");
+    }
+
+    #[test]
+    fn stem_quoted_token1_is_not_a_subcommand() {
+        assert_eq!(stem_of("printf '%s\\n' a b"), "printf");
     }
 
     // Minimal CommandSource impl for tests
