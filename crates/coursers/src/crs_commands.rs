@@ -1520,7 +1520,10 @@ pub fn cmd_discover(
                  unexpected — an empty scan is also what a history parser that fails to \
                  match the current transcript format looks like."
             );
-        } else {
+        } else if std::path::Path::new(".git").exists() {
+            // HANDOFF.tools.yaml is a tracked file of a git checkout. Outside one, the cwd
+            // is not a project root, and writing there leaves a stray file behind (a run
+            // from ~/dev created ~/dev/.ctx/HANDOFF.tools.yaml).
             write_tools_yaml(&report, since, &rtk_map, ctx.join("HANDOFF.tools.yaml"));
         }
 
