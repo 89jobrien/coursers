@@ -46,7 +46,7 @@ shell-words = "1"
 tempfile = "3"
 thiserror = "2"
 toml = "0.8"
-walkdir = "2"
+walkdir = "3"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
