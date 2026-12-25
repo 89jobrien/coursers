@@ -142,6 +142,20 @@ action = "deny"
 message = "Blocked edit to sqlx offline query cache. Regenerate with cargo sqlx prepare."
 
 # ---------------------------------------------------------------------------
+# PostToolUse — output redaction
+# ---------------------------------------------------------------------------
+
+# Matching is exact tool-name only (crates/core/src/hook/pipeline.rs matches_tool),
+# so "*" is the only single-token way to cover MCP tools (mcp__<server>__<tool>).
+# Redacts every tool response through obfsck at standard level.
+[[hooks]]
+label = "guardian/obfsck-redact-tool-output"
+event = "post-tool-use"
+matcher = "*"
+action = "redact"
+level = "standard"
+
+# ---------------------------------------------------------------------------
 # PostToolUse / Bash — side-effects
 # ---------------------------------------------------------------------------
 

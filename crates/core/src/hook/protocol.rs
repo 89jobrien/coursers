@@ -127,6 +127,54 @@ pub fn extract_output(resp: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Extract every text field a Redact rule must scan from a `tool_response`.
+///
+/// Claude Code sends several shapes, all seen in session transcripts: a bare string
+/// (Read and some MCP tools), a Bash object with `stdout`/`stderr`, a Read object with
+/// `file.content`, an MCP object with `output`, a `content` string, and a list of
+/// `{"type":"text","text":...}` blocks. Text fields are joined with newlines so a secret
+/// in any of them is visible to obfsck. Returns None when no text field is present (for
+/// example an Edit response holding only a path and a success flag).
+///
+/// `extract_output` stays as is: the Bash filter path depends on its concatenation order.
+pub fn extract_redactable_text(resp: &serde_json::Value) -> Option<String> {
+    fn blocks_text(blocks: &[serde_json::Value]) -> impl Iterator<Item = &str> {
+        blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    match resp {
+        serde_json::Value::String(s) => parts.push(s),
+        serde_json::Value::Array(blocks) => parts.extend(blocks_text(blocks)),
+        serde_json::Value::Object(_) => {
+            for key in ["output", "stdout", "stderr", "content"] {
+                match resp.get(key) {
+                    Some(serde_json::Value::String(s)) => parts.push(s),
+                    Some(serde_json::Value::Array(blocks)) => parts.extend(blocks_text(blocks)),
+                    _ => {}
+                }
+            }
+            if let Some(s) = resp
+                .get("file")
+                .and_then(|f| f.get("content"))
+                .and_then(|c| c.as_str())
+            {
+                parts.push(s);
+            }
+        }
+        _ => {}
+    }
+
+    parts.retain(|s| !s.is_empty());
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +240,58 @@ mod tests {
     fn extract_output_neither() {
         let v = json!({"exit_code": 0});
         assert!(extract_output(&v).is_none());
+    }
+
+    #[test]
+    fn redactable_text_reads_bare_string_response() {
+        let v = json!("token ghp_secret");
+        assert_eq!(extract_redactable_text(&v).unwrap(), "token ghp_secret");
+    }
+
+    #[test]
+    fn redactable_text_joins_bash_stdout_and_stderr() {
+        let v = json!({"stdout": "out line", "stderr": "err line", "exit_code": 1});
+        assert_eq!(extract_redactable_text(&v).unwrap(), "out line\nerr line");
+    }
+
+    #[test]
+    fn redactable_text_reads_read_file_content() {
+        let v = json!({"type": "text", "file": {"filePath": "/tmp/x", "content": "key=abc"}});
+        assert_eq!(extract_redactable_text(&v).unwrap(), "key=abc");
+    }
+
+    #[test]
+    fn redactable_text_reads_mcp_output_field() {
+        let v = json!({"output": "result body"});
+        assert_eq!(extract_redactable_text(&v).unwrap(), "result body");
+    }
+
+    #[test]
+    fn redactable_text_joins_mcp_text_blocks() {
+        let v = json!({"content": [
+            {"type": "text", "text": "first"},
+            {"type": "image", "data": "AAAA"},
+            {"type": "text", "text": "second"}
+        ]});
+        assert_eq!(extract_redactable_text(&v).unwrap(), "first\nsecond");
+    }
+
+    #[test]
+    fn redactable_text_reads_bare_block_list() {
+        let v = json!([{"type": "text", "text": "listed"}]);
+        assert_eq!(extract_redactable_text(&v).unwrap(), "listed");
+    }
+
+    #[test]
+    fn redactable_text_none_for_edit_response_without_text() {
+        let v = json!({"filePath": "/tmp/x", "success": true});
+        assert!(extract_redactable_text(&v).is_none());
+    }
+
+    #[test]
+    fn redactable_text_none_for_empty_strings() {
+        let v = json!({"stdout": "", "stderr": ""});
+        assert!(extract_redactable_text(&v).is_none());
     }
 
     #[test]
