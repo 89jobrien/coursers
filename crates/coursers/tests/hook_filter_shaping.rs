@@ -24,6 +24,8 @@ struct Fixture {
     project: PathBuf,
     home: PathBuf,
     filters: PathBuf,
+    /// Directory holding a stub `obfsck`, prepended to PATH when set.
+    stub_dir: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -53,6 +55,37 @@ impl Fixture {
             project,
             home,
             filters,
+            stub_dir: None,
+        }
+    }
+
+    /// Like [`Fixture::with_plugin`], with a stub `obfsck` first on PATH. A missing obfsck fails
+    /// closed (the output is withheld), and CI does not install one, so ordering tests need a
+    /// stand-in that redacts the same way obfsck does for the token shapes they use.
+    fn with_redacting_obfsck(filter_rules: &str, plugin: &str) -> Self {
+        let mut fixture = Self::with_plugin(filter_rules, Some(plugin));
+        let bin = fixture._temp.path().join("stubbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let obfsck = bin.join("obfsck");
+        std::fs::write(
+            &obfsck,
+            "#!/bin/sh\nexec sed -E 's/ghp_[A-Za-z0-9]+/REDACTED/g'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&obfsck, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fixture.stub_dir = Some(bin);
+        fixture
+    }
+
+    fn path(&self) -> String {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        match &self.stub_dir {
+            Some(dir) => format!("{}:{inherited}", dir.display()),
+            None => inherited,
         }
     }
 
@@ -63,6 +96,7 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("COURSERS_STATE", self.project.join("state.json"))
             .env("CRS_FILTERS", &self.filters)
+            .env("PATH", self.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -432,9 +466,9 @@ fn claude_and_opencode_agree_on_an_unchanged_log() {
 // REGRESSION: redaction must run before shaping, not after
 // ---------------------------------------------------------------------------
 
-/// A `redact` rule wired the way the live `godmode.toml` wires it. `obfsck` must be on PATH
-/// for this to do anything — it is, in this environment, which is the point: the test is
-/// about ordering, not about obfsck's availability.
+/// A `redact` rule wired the way the live `godmode.toml` wires it. The test runs against a stub
+/// `obfsck` (see `Fixture::with_redacting_obfsck`), so it asserts ordering and does not depend
+/// on the real binary being installed on the CI runner.
 const REDACT_RULE: &str = r#"
 [[hooks]]
 label = "probe/redact"
@@ -473,7 +507,7 @@ match_pattern = "REDACTED"
 #[test]
 fn redaction_runs_before_shaping_so_filters_see_redacted_text() {
     let filters = MATCHES_ONLY_REDACTED;
-    let f = Fixture::with_plugin(filters, Some(REDACT_RULE));
+    let f = Fixture::with_redacting_obfsck(filters, REDACT_RULE);
     let log = format!("error: token {GITHUB_TOKEN} rejected\n");
     let json = f.post_bash("cargo check", &log, 0);
 
@@ -497,7 +531,7 @@ pattern = ".*"
 mode = "match-lines"
 match_pattern = ".*"
 "#;
-    let f = Fixture::with_plugin(filters, Some(REDACT_RULE));
+    let f = Fixture::with_redacting_obfsck(filters, REDACT_RULE);
     let log = format!("prefix\ntoken={GITHUB_TOKEN}\nsuffix\n");
     let json = f.post_bash("some-arbitrary-command", &log, 0);
     let out = shaped(&json).unwrap_or_default();
@@ -509,7 +543,7 @@ match_pattern = ".*"
 #[test]
 fn claude_and_opencode_agree_on_redaction_order() {
     let filters = MATCHES_ONLY_REDACTED;
-    let f = Fixture::with_plugin(filters, Some(REDACT_RULE));
+    let f = Fixture::with_redacting_obfsck(filters, REDACT_RULE);
     let log = format!("error: token {GITHUB_TOKEN} rejected\n");
 
     let opencode = f.post_bash("cargo check", &log, 101);
