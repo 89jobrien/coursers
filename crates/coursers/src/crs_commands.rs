@@ -785,16 +785,12 @@ pub fn cmd_hook(hook_target: &str, event_str: &str) {
         .and_then(|r| r.get("exit_code"))
         .and_then(|v| v.as_i64());
 
-    // Claude sends `output`, Codex sends `stdout` — mirrors protocol::extract_output.
+    // Text the Redact rule scans. Covers every tool_response shape in session transcripts;
+    // the Bash filter path keeps using protocol::extract_output.
     let output = json
         .as_ref()
         .and_then(|j| j.get("tool_response"))
-        .and_then(|r| {
-            r.get("output")
-                .or_else(|| r.get("stdout"))
-                .and_then(|v| v.as_str())
-        })
-        .map(String::from);
+        .and_then(coursers_core::hook::protocol::extract_redactable_text);
 
     if hook_target == "codex" {
         run_codex_backend(
